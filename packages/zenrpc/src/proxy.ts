@@ -1,30 +1,65 @@
-import { nanoid } from "nanoid";
 import type { RouterProxy } from "./types";
 import { serialize } from "./protocol";
 import type { createPendingRequests } from "./pending";
 
 type ProxyDeps = {
-  send: (data: string) => void;
-  pending: ReturnType<typeof createPendingRequests>;
+    send: (data: string) => void;
+    pending: ReturnType<typeof createPendingRequests>;
 };
 
-export const createProxy = <T extends Record<string, any>>(
-  deps: ProxyDeps,
-): RouterProxy<T> => {
-  const makeProxy = (currentPath: string[]): any => {
-    return new Proxy(function () {}, {
-      get(_target, prop, _receiver) {
-        if (typeof prop === "symbol") return undefined;
-        return makeProxy([...currentPath, prop as string]);
-      },
-      apply(_target, _thisArg, args: unknown[]) {
-        const id = nanoid();
-        const promise = deps.pending.add(id);
-        deps.send(serialize({ type: "request", id, path: currentPath, args }));
-        return promise;
-      },
-    });
-  };
+let _nextId = 0;
 
-  return makeProxy([]) as RouterProxy<T>;
+const nextId = () => String(++_nextId);
+
+export const createProxy = <T extends Record<string, any>>(
+    deps: ProxyDeps,
+): RouterProxy<T> => {
+    const proxyCache = new Map<string, any>();
+
+    const makeProxy = (path: string): any => {
+        if (proxyCache.has(path)) {
+            return proxyCache.get(path);
+        }
+
+        const proxyInstance = new Proxy(function () {}, {
+            get(_target, prop, _receiver) {
+                if (
+                    typeof prop === "symbol" ||
+                    prop === "then" ||
+                    prop === "toJSON"
+                ) {
+                    return undefined;
+                }
+
+                const childPath = path
+                    ? `${path}.${prop as string}`
+                    : (prop as string);
+
+                return makeProxy(childPath);
+            },
+
+            apply(_target, _thisArg, args: unknown[]) {
+                const id = nextId();
+                const promise = deps.pending.add(id);
+
+                const pathArray = path ? path.split(".") : [];
+
+                deps.send(
+                    serialize({
+                        type: "request",
+                        id,
+                        path: pathArray,
+                        args,
+                    }),
+                );
+
+                return promise;
+            },
+        });
+
+        proxyCache.set(path, proxyInstance);
+        return proxyInstance;
+    };
+
+    return makeProxy("") as RouterProxy<T>;
 };
