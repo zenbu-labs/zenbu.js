@@ -151,14 +151,6 @@ export const runSectionMigrations = async (args: {
     const migration = migrations[v]!;
     const ops: MigrationOp[] = migration.operations ?? [];
 
-    const removeOps = ops.filter(
-      (o) =>
-        o.op === "remove" && (o.kind === "collection" || o.kind === "blob"),
-    );
-    for (const op of removeOps) {
-      await (client as any)[name]?.[op.key]?.delete?.();
-    }
-
     const currentRoot = client.readRoot() as Record<string, any>;
     const sectionData = currentRoot?.[name] ?? {};
 
@@ -188,6 +180,20 @@ export const runSectionMigrations = async (args: {
           `Section "${name}" migration to version ${v + 1} produced data that doesn't match its schema: ${issues}`,
         );
       }
+    }
+
+    // The destructive counterpart to `addCollectionOps`/`addBlobOps` below:
+    // deliberately placed after a possible throw above (migrate() itself
+    // throwing, or the validation check failing) so a rejected step never
+    // deletes physical storage the root JSON still points to. Must still
+    // run before the write, since `getCollectionId()` resolves each id by
+    // reading the current root pointer.
+    const removeOps = ops.filter(
+      (o) =>
+        o.op === "remove" && (o.kind === "collection" || o.kind === "blob"),
+    );
+    for (const op of removeOps) {
+      await (client as any)[name]?.[op.key]?.delete?.();
     }
 
     await client.update((r: any) => {

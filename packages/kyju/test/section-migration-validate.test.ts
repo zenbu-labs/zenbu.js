@@ -87,6 +87,52 @@ describe("section migration schema validation", () => {
     expect(root._plugins?.sectionMigrator?.kernel?.version ?? 0).toBe(0);
   });
 
+  it("does not delete a section's on-disk collection when the same step's validation fails", async () => {
+    const dbPath = tmpDbPath();
+    cleanupPath = dbPath;
+
+    const initialSchema = createSchema({
+      title: f.string().default("hi"),
+      logs: f.collection(zod.object({ msg: zod.string() })),
+    });
+
+    await createDb({
+      path: dbPath,
+      sections: [{ name: "alpha", schema: initialSchema, migrations: [] }],
+      send: () => {},
+    });
+
+    const rootBefore = JSON.parse(fs.readFileSync(path.join(dbPath, "root.json"), "utf-8"));
+    const collectionId = rootBefore.alpha.logs.collectionId;
+    const collectionDir = path.join(dbPath, "collections", collectionId);
+    expect(fs.existsSync(collectionDir)).toBe(true);
+
+    const nextSchema = createSchema({
+      title: f.string().default(""),
+    });
+
+    // Removes `logs` AND returns schema-invalid data (title should be a
+    // string, not a number) -- validation must reject this before the
+    // collection's on-disk storage gets deleted.
+    const migrations: KyjuMigration[] = [
+      {
+        version: 1,
+        operations: [{ op: "remove", key: "logs", kind: "collection" }],
+        migrate: (prev) => ({ title: 123 }),
+      },
+    ];
+
+    await expect(
+      openSectionedDb(dbPath, [{ name: "alpha", schema: nextSchema, migrations }]),
+    ).rejects.toThrow(/doesn't match its schema/);
+
+    expect(fs.existsSync(collectionDir)).toBe(true);
+
+    const rootAfter = JSON.parse(fs.readFileSync(path.join(dbPath, "root.json"), "utf-8"));
+    expect(rootAfter.alpha.logs).toEqual(rootBefore.alpha.logs);
+    expect(rootAfter._plugins?.sectionMigrator?.alpha?.version ?? 0).toBe(0);
+  });
+
   it("still applies a correct migration normally", async () => {
     const dbPath = tmpDbPath();
     cleanupPath = dbPath;
