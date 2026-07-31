@@ -353,6 +353,14 @@ const initializeSectionedDbIfNeeded = (
 
 const createDbEffect = <TShape extends SchemaShape>(
   userConfig: CreateDbConfig<TShape>,
+  /**
+   * Reports the writer lock the moment it is taken, so `createDb` can give
+   * it back if any later init step fails. Everything between acquiring the
+   * lock and registering the exit hook can throw — duplicate section names,
+   * a schema that won't build, a migration the migrator rejects — and
+   * without this the lock file survives with a live PID.
+   */
+  onLockAcquired?: (lock: { dbPath: string; nonce: string }) => void,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -372,6 +380,7 @@ const createDbEffect = <TShape extends SchemaShape>(
       try: () => acquireLock(config.dbPath),
       catch: (e) => e as Error,
     });
+    onLockAcquired?.({ dbPath: config.dbPath, nonce: lockNonce });
 
     // Ensure the dedicated tmp staging directory exists before anything else
     // can try to write. Every `writeJsonFile` stages through `config.tmpDir`
@@ -750,7 +759,24 @@ const createDbEffect = <TShape extends SchemaShape>(
 export const createDb = async <TShape extends SchemaShape>(
   config: CreateDbConfig<TShape>,
 ): Promise<Db<TShape>> => {
-  return Effect.runPromise(
-    createDbEffect(config).pipe(Effect.provide(NodeFileSystem.layer)),
-  );
+  const lock: { held: { dbPath: string; nonce: string } | null } = {
+    held: null,
+  };
+  try {
+    return await Effect.runPromise(
+      createDbEffect(config, (acquired) => {
+        lock.held = acquired;
+      }).pipe(Effect.provide(NodeFileSystem.layer)),
+    );
+  } catch (err) {
+    // A failed open must not keep the writer lock. The caller is often
+    // still alive afterwards — a service that throws in `evaluate()` is
+    // recorded as failed while the process keeps running — so the lock
+    // would otherwise sit there with a live PID and lock out every
+    // sibling process until exit. `releaseLock` re-reads the file and
+    // only unlinks when the nonce is still ours, so a concurrent Db in
+    // this process keeps its own lock.
+    if (lock.held) await releaseLock(lock.held.dbPath, lock.held.nonce);
+    throw err;
+  }
 };

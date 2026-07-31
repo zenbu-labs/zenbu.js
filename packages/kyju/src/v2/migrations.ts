@@ -74,6 +74,82 @@ function isDefaultSubsetMatch(current: any, oldDefault: any): boolean {
   return true;
 }
 
+function describeResult(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "an array";
+  if (value === undefined) return "undefined";
+  return `a ${typeof value}`;
+}
+
+/**
+ * Gate a migration's output before it is persisted and its version is
+ * recorded. Both failure modes below used to write straight through and
+ * still advance the version, which is unrecoverable: the next boot sees
+ * the migration as already applied and never runs it again.
+ *
+ * - `migrate()` returns nothing. A stubbed-out body (`migrate: () => {}`)
+ *   wrote `undefined` over the whole section.
+ * - `migrate()` returns `prev` without calling `ctx.apply(prev)`, so the
+ *   declared `operations` never ran. Nothing looks wrong at write time,
+ *   but every key the migration promised is missing.
+ *
+ * `alter` ops are deliberately not checked — `applyOperations` only
+ * rewrites an altered default when the current value still matches the
+ * old one, so their effect is conditional by design.
+ */
+export function validateMigrationResult(args: {
+  result: unknown;
+  ops: MigrationOp[];
+  target: string;
+  version: number;
+  custom: boolean;
+}): Record<string, any> {
+  const { result, ops, target, version, custom } = args;
+  const where = `${target} migration to version ${version}`;
+
+  if (typeof result !== "object" || result === null || Array.isArray(result)) {
+    throw new Error(
+      `${where} returned ${describeResult(result)} instead of an object. ` +
+        `migrate() must return the migrated data — call ctx.apply(prev) to run ` +
+        `the declared operations and return its result.`,
+    );
+  }
+
+  const record = result as Record<string, any>;
+
+  // `applyOperations` runs ops in order, so only the last add/remove for a
+  // key describes the state it should end in. Testing each op on its own
+  // would reject a legitimate remove-then-re-add — which is the only way to
+  // actually change a field's kind, since `alter`'s `kindChanged` doesn't
+  // move storage — and refuse to open the DB over it.
+  const finalOpByKey = new Map<string, MigrationOp>();
+  for (const op of ops) {
+    if (op.op === "add" || op.op === "remove") finalOpByKey.set(op.key, op);
+  }
+
+  const missing: string[] = [];
+  const leftover: string[] = [];
+  for (const [key, op] of finalOpByKey) {
+    if (op.op === "add" && !(key in record)) missing.push(key);
+    else if (op.op === "remove" && key in record) leftover.push(key);
+  }
+  if (missing.length === 0 && leftover.length === 0) return record;
+
+  const detail = [
+    missing.length ? `missing added key(s): ${missing.join(", ")}` : null,
+    leftover.length ? `still has removed key(s): ${leftover.join(", ")}` : null,
+  ]
+    .filter(Boolean)
+    .join("; ");
+
+  throw new Error(
+    `${where} did not apply its declared operations — ${detail}. ` +
+      (custom
+        ? `The migrate() body must call ctx.apply(prev) and return its result.`
+        : `applyOperations did not honor the migration's operations.`),
+  );
+}
+
 export function applyOperations(
   data: Record<string, any>,
   ops: MigrationOp[],
