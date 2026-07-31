@@ -15,7 +15,7 @@
  * one even when nothing changed — breaking `useSyncExternalStore`'s
  * caching and looping forever.
  *
- * Known limitations (documented rather than solved — see docs/sync-protocol.md):
+ * Known limitations (documented rather than solved):
  *  - Only `get`/`has`/`ownKeys` are trapped. A selector that returns the
  *    tracking proxy itself untouched (`root => root`) is detected via
  *    identity and treated as "depends on everything".

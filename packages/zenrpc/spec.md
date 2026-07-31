@@ -181,7 +181,7 @@ Tagged errors are serialized by extracting own enumerable properties, excluding 
 
 Each side accesses the remote router through a proxy object that provides full type safety. The proxy uses `Proxy` with:
 
-- **`get` trap** — records the property name and returns a new proxy, building up the method path.
+- **`get` trap** — returns a proxy for the accessed property, building up the method path. Each parent node caches its children by property name, so repeated access of the same path returns the identical proxy instead of reallocating one (zenbu.js#33).
 - **`apply` trap** — serializes the accumulated path and arguments into a `request` message, sends it, and returns a `Promise` that resolves when the corresponding `response` arrives.
 
 Each request is assigned a unique ID. A pending request map tracks outstanding promises and resolves or rejects them when responses arrive.
