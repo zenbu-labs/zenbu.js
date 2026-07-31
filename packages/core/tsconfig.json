@@ -17,6 +17,9 @@
       "@zenbujs/core/registry": [
         "./src/registry.ts"
       ],
+      "@zenbujs/core/runtime": [
+        "./src/runtime.ts"
+      ],
       "@zenbujs/core/registry-generated": [
         "./src/registry-generated.ts"
       ],
