@@ -137,4 +137,61 @@ describe("createProxy", () => {
     expect(ids).toHaveLength(3);
     expect(new Set(ids).size).toBe(3);
   });
+
+  describe("node caching (#33)", () => {
+    it("returns the identical node object for repeated access of the same path segment", () => {
+      const pending = createPendingRequests();
+      type Router = { users: { get: (id: string) => unknown } };
+      const proxy = createProxy<Router>({ send: () => {}, pending });
+
+      const usersA = proxy.users;
+      const usersB = proxy.users;
+      expect(usersA).toBe(usersB);
+
+      const getA = proxy.users.get;
+      const getB = proxy.users.get;
+      expect(getA).toBe(getB);
+    });
+
+    it("caches independently per distinct sibling path", () => {
+      const pending = createPendingRequests();
+      type Router = {
+        users: { get: (id: string) => unknown };
+        posts: { get: (id: string) => unknown };
+      };
+      const proxy = createProxy<Router>({ send: () => {}, pending });
+
+      expect(proxy.users).not.toBe(proxy.posts);
+      expect(proxy.users.get).not.toBe(proxy.posts.get);
+      // but each is still stable across repeated access
+      expect(proxy.users.get).toBe(proxy.users.get);
+    });
+
+    it("caching does not change call behavior — same method still sends a fresh request each call", async () => {
+      const sent: string[] = [];
+      const pending = createPendingRequests();
+
+      type Router = { greet: (name: string) => string };
+      const proxy = createProxy<Router>({
+        send: (data) => {
+          sent.push(data);
+          const msg = deserialize(data);
+          if (msg.type === "request") {
+            pending.resolve(msg.id, `hi ${msg.args[0]}`);
+          }
+        },
+        pending,
+      });
+
+      const greet = proxy.greet;
+      const r1 = await greet("a");
+      const r2 = await greet("b");
+
+      expect(r1).toBe("hi a");
+      expect(r2).toBe("hi b");
+      expect(sent).toHaveLength(2);
+      const ids = sent.map((s) => (deserialize(s) as { id: string }).id);
+      expect(new Set(ids).size).toBe(2);
+    });
+  });
 });
