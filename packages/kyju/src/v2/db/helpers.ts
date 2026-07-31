@@ -27,6 +27,9 @@ export type DbConfig = {
   blobDataName: string;
   maxPageSize: number;
   checkReferences: boolean;
+  /** Max root ops retained for delta sync (zenbu.js#29). A reconnect whose
+   * gap exceeds this falls back to a full root sync. */
+  rootOpLogCapacity: number;
 };
 
 export type Session = {
@@ -103,14 +106,16 @@ export const makeErrorAck = ({ requestId, sessionId, _tag, message }: {
 });
 
 
-export const broadcastWrite = ({ sessions, excludeSessionId, op }: {
+export const broadcastWrite = ({ sessions, excludeSessionId, op, version }: {
   sessions: Map<string, Session>;
   excludeSessionId: string;
   op: WriteOp;
+  /** Present for root ops — see `ClientEvent`'s `replicated-write` variant. */
+  version?: number;
 }) => {
   for (const [, session] of sessions) {
     if (session.sessionId === excludeSessionId) continue;
-    session.send({ kind: "replicated-write", op });
+    session.send({ kind: "replicated-write", op, version });
   }
 };
 
@@ -533,6 +538,7 @@ export type DbHandlerContext = {
   blobMutex: Effect.Semaphore;
   dbSend: (event: DbSendEvent) => void;
   rootCache: import("./root-cache").RootCache;
+  rootVersionLog: import("./root-version-log").RootVersionLog;
 };
 
 export const validateSession = (

@@ -153,6 +153,31 @@ const applyWriteBatch = ({
 // go through the same reducer.
 const applyReplicatedWrite = applyWrite;
 
+/**
+ * Fold a `RootSync` connect ack (full or delta) into `{ root, version }`.
+ * For `mode: "delta"`, replays the missed root ops onto the root we
+ * already have — the server only sends a delta when it verified this is
+ * contiguous with our last known version (see `root-version-log.ts`).
+ */
+const applyRootSync = (
+  priorRoot: KyjuJSON | undefined,
+  sync: { mode: "full"; root: KyjuJSON; version: number } | { mode: "delta"; ops: WriteOp[]; version: number },
+): { root: KyjuJSON; version: number } => {
+  if (sync.mode === "full") return { root: sync.root, version: sync.version };
+  const root = sync.ops.reduce<KyjuJSON>((acc, op) => {
+    switch (op.type) {
+      case "root.set":
+        return setAtPath({ root: acc, path: op.path, value: op.value });
+      case "root.delete":
+        return deleteAtPath({ root: acc, path: op.path });
+      default:
+        // Only root ops are ever written to the server's op log.
+        return acc;
+    }
+  }, priorRoot ?? {});
+  return { root, version: sync.version };
+};
+
 export type CollectionConcatCallback = (data: {
   collectionId: string;
   newItems: KyjuJSON[];
@@ -162,6 +187,13 @@ export type CollectionConcatCallback = (data: {
 const createReplicaEffect = (
   replicaId: string,
   collectionCallbacks: Map<string, Set<CollectionConcatCallback>>,
+  // Deliberately NOT part of `ClientState`/`stateRef` (zenbu.js#29): it's
+  // internal protocol bookkeeping, not observable application data, so
+  // tracking it on a separate `Ref` means updating it never publishes to
+  // `stateRef.changes` — a write's own version arriving asynchronously
+  // after its optimistic apply doesn't cost subscribers (path-keyed or
+  // whole-state, #31) an extra, no-op notify.
+  rootVersionRef: Ref.Ref<number>,
 ) =>
   Effect.gen(function* () {
     const awaiter = makeRequestAwaiter();
@@ -222,6 +254,16 @@ const createReplicaEffect = (
       Effect.gen(function* () {
         switch (event.kind) {
           case "connect": {
+            // If we were already connected (this is a reconnect after a
+            // dropped transport, not the replica's first-ever connect),
+            // tell the server our last known root version so it can try
+            // to serve a delta instead of the whole document (zenbu.js#29).
+            const priorState = yield* Ref.get(stateRef);
+            const sinceVersion =
+              priorState.kind === "connected"
+                ? yield* Ref.get(rootVersionRef)
+                : undefined;
+
             const requestId = nanoid();
             const ack = yield* sendToServer<ConnectAck>(
               {
@@ -231,16 +273,22 @@ const createReplicaEffect = (
                   version: event.version,
                   requestId,
                   replicaId,
+                  sinceVersion,
                 },
               },
               requestId,
             );
             if (ack.error) return yield* Effect.fail(ack.error);
 
+            const { root, version } = applyRootSync(
+              priorState.kind === "connected" ? priorState.root : undefined,
+              ack,
+            );
+            yield* Ref.set(rootVersionRef, version);
             yield* Ref.set(stateRef, {
               kind: "connected" as const,
               sessionId: ack.sessionId,
-              root: ack.root,
+              root,
               collections: [],
               blobs: [],
             });
@@ -324,7 +372,7 @@ const createReplicaEffect = (
             const writeRequestId = nanoid();
             const writeAck = yield* traceKyju(
               "kyju:replica.sendToServer",
-              sendToServer<Ack>(
+              sendToServer<Ack<{ version?: number }>>(
                 {
                   kind: "write",
                   op: event.op,
@@ -337,6 +385,12 @@ const createReplicaEffect = (
               { op: event.op.type },
             );
             if (writeAck.error) return yield* Effect.fail(writeAck.error);
+            // Root ops carry the server's resulting version back on the
+            // ack (zenbu.js#29) — tracked on `rootVersionRef`, not
+            // `stateRef`, so this costs subscribers nothing.
+            if (writeAck.version !== undefined) {
+              yield* Ref.set(rootVersionRef, writeAck.version);
+            }
             return;
           }
 
@@ -367,7 +421,7 @@ const createReplicaEffect = (
               const writeRequestId = nanoid();
               const writeAck = yield* traceKyju(
                 "kyju:replica.sendToServer",
-                sendToServer<Ack>(
+                sendToServer<Ack<{ version?: number }>>(
                   {
                     kind: "write",
                     op,
@@ -380,6 +434,9 @@ const createReplicaEffect = (
                 { op: op.type },
               );
               if (writeAck.error) return yield* Effect.fail(writeAck.error);
+              if (writeAck.version !== undefined) {
+                yield* Ref.set(rootVersionRef, writeAck.version);
+              }
             }
             return;
           }
@@ -387,6 +444,9 @@ const createReplicaEffect = (
           case "replicated-write": {
             yield* requireConnected({ ref: stateRef });
             yield* applyReplicatedWrite({ stateRef, op: event.op });
+            if (event.version !== undefined) {
+              yield* Ref.set(rootVersionRef, event.version);
+            }
             yield* notifyConcatCallbacks(event.op);
             return;
           }
@@ -479,6 +539,7 @@ const createReplicaEffect = (
 
               case "reconnect": {
                 const reconState = yield* requireConnected({ ref: stateRef });
+                const lastKnownVersion = yield* Ref.get(rootVersionRef);
                 const disconnectId = nanoid();
                 const disconnectAck = yield* sendToServer<Ack<any, any>>(
                   {
@@ -506,6 +567,9 @@ const createReplicaEffect = (
                       version: VERSION,
                       requestId: connectId,
                       replicaId,
+                      // Captured before the disconnect above, so we still
+                      // know it here — enables delta sync (zenbu.js#29).
+                      sinceVersion: lastKnownVersion,
                     },
                   },
                   connectId,
@@ -513,10 +577,12 @@ const createReplicaEffect = (
                 if (connectAck.error)
                   return yield* Effect.fail(connectAck.error);
 
+                const { root, version } = applyRootSync(reconState.root, connectAck);
+                yield* Ref.set(rootVersionRef, version);
                 yield* Ref.set(stateRef, {
                   kind: "connected" as const,
                   sessionId: connectAck.sessionId,
-                  root: connectAck.root,
+                  root,
                   collections: [],
                   blobs: [],
                 });
@@ -544,6 +610,7 @@ export const createReplica = (args: CreateReplicaArgs) => {
     SubscriptionRef.make<ClientState>({ kind: "disconnected" }),
   );
   const collectionCallbacks = new Map<string, Set<CollectionConcatCallback>>();
+  const rootVersionRef = Effect.runSync(Ref.make(0));
 
   const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
@@ -555,7 +622,7 @@ export const createReplica = (args: CreateReplicaArgs) => {
     );
 
   const { postMessage: rawPostMessageEffect } = Effect.runSync(
-    provide(createReplicaEffect(replicaId, collectionCallbacks)),
+    provide(createReplicaEffect(replicaId, collectionCallbacks, rootVersionRef)),
   );
 
   const postMessageEffect = (event: ClientEvent) =>
@@ -582,6 +649,12 @@ export const createReplica = (args: CreateReplicaArgs) => {
   };
 
   const getState = (): ClientState => Effect.runSync(Ref.get(stateRef));
+
+  /** The replica's last known root version (zenbu.js#29) — the value it
+   * will send as `sinceVersion` on its next reconnect. Not part of
+   * `ClientState`; see the doc on `createReplicaEffect`'s `rootVersionRef`
+   * param for why. */
+  const getRootVersion = (): number => Effect.runSync(Ref.get(rootVersionRef));
 
   const _forceState = (state: ClientState) => {
     Effect.runSync(Ref.set(stateRef, state));
@@ -667,5 +740,5 @@ export const createReplica = (args: CreateReplicaArgs) => {
     };
   };
 
-  return { postMessage, postMessageEffect, getState, _forceState, subscribe, replicaId, onCollectionConcat, offCollectionConcat };
+  return { postMessage, postMessageEffect, getState, getRootVersion, _forceState, subscribe, replicaId, onCollectionConcat, offCollectionConcat };
 };

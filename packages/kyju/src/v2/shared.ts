@@ -147,7 +147,20 @@ export type DbUpdateMessage =
   | BlobMetadataUpdate
   | ReconnectUpdate;
 
-export type ConnectAck = Ack<{ root: KyjuJSON }, "VersionMismatchError">;
+/**
+ * Reconnect delta sync (zenbu.js#29): a `connect` may carry `sinceVersion`
+ * (the client's last known root version). When the server can serve every
+ * root op since then from its bounded op log, it responds `mode: "delta"`
+ * with just those ops instead of the whole document. Otherwise (no
+ * `sinceVersion`, or the gap is older than the log retains, or the
+ * server's version counter is behind the client's — e.g. a process
+ * restart) it falls back to `mode: "full"`. See spec.md.
+ */
+export type RootSync =
+  | { mode: "full"; root: KyjuJSON; version: number }
+  | { mode: "delta"; ops: WriteOp[]; version: number };
+
+export type ConnectAck = Ack<RootSync, "VersionMismatchError">;
 export type CollectionFetchRangeAck = Ack<
   { items: KyjuJSON[]; totalCount: number },
   "NotFoundError"
@@ -171,7 +184,14 @@ export type ClientEvent =
    * `kind: "write"` events.
    */
   | { kind: "write-batch"; ops: WriteOp[] }
-  | { kind: "replicated-write"; op: WriteOp }
+  /**
+   * `version` is present only for root ops (`root.set`/`root.delete`) — it
+   * mirrors the server's root version counter so a replica's local
+   * `rootVersion` stays in lockstep for as long as it stays connected,
+   * without needing a separate "what version am I at" round trip
+   * (zenbu.js#29).
+   */
+  | { kind: "replicated-write"; op: WriteOp; version?: number }
   | { kind: "read"; op: ReadOp }
   | { kind: "db-update"; message: DbUpdateMessage };
 
@@ -185,6 +205,9 @@ export type ServerEvent =
         version: number;
         requestId: string;
         replicaId: string;
+        /** The replica's last known root version, if it has one (i.e. this
+         * is a reconnect, not a first-ever connect). Enables delta sync. */
+        sinceVersion?: number;
       };
     }
   | {

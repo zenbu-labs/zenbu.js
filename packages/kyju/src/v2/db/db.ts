@@ -18,6 +18,7 @@ import {
   writeJsonFile,
 } from "./helpers";
 import { makeRootCache } from "./root-cache";
+import { makeRootVersionLog } from "./root-version-log";
 import { traceKyju } from "../trace";
 import type { Schema, SchemaShape } from "./schema";
 import { getZodDefault } from "./schema";
@@ -53,6 +54,10 @@ export type CreateDbConfig<TShape extends SchemaShape = SchemaShape> = {
   send: (event: DbSendEvent) => void;
   maxPageSize?: number;
   checkReferences?: boolean;
+  /** Max root ops retained for reconnect delta sync (zenbu.js#29). Default
+   * 1000. A reconnecting replica whose gap exceeds this falls back to a
+   * full root sync — see spec.md's "Reconnect (delta sync)" section. */
+  rootOpLogCapacity?: number;
   plugins?: DbPlugin[];
   schema?: Schema<TShape>;
   migrations?: KyjuMigration[];
@@ -218,7 +223,7 @@ function releaseLockOnExit(dbPath: string, ourNonce: string): void {
 
 const DEFAULT_CONFIG: Omit<
   DbConfig,
-  "dbPath" | "tmpDir" | "maxPageSize" | "checkReferences"
+  "dbPath" | "tmpDir" | "maxPageSize" | "checkReferences" | "rootOpLogCapacity"
 > = {
   rootName: "root",
   collectionsDirName: "collections",
@@ -363,6 +368,7 @@ const createDbEffect = <TShape extends SchemaShape>(
       tmpDir: nodePath.join(userConfig.path, ".tmp"),
       maxPageSize: userConfig.maxPageSize ?? 1024 * 1024,
       checkReferences: userConfig.checkReferences ?? false,
+      rootOpLogCapacity: userConfig.rootOpLogCapacity ?? 1000,
     };
 
     // Acquire the writer lock before doing anything else. If a sibling
@@ -448,6 +454,12 @@ const createDbEffect = <TShape extends SchemaShape>(
       makeRootCache(fs, config, rootMutex),
     );
 
+    // In-memory only (zenbu.js#29) — a fresh process starts back at
+    // version 0 with an empty log, which `getOpsSince` treats as "can't
+    // serve a delta" whenever a reconnecting client's remembered version
+    // is nonzero, correctly forcing a full resync after a restart.
+    const rootVersionLog = yield* makeRootVersionLog(config.rootOpLogCapacity);
+
     const ctx: DbHandlerContext = {
       fs,
       config,
@@ -457,6 +469,7 @@ const createDbEffect = <TShape extends SchemaShape>(
       blobMutex,
       dbSend: userConfig.send,
       rootCache,
+      rootVersionLog,
     };
 
     const postMessageEffect = (event: ServerEvent) =>

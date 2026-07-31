@@ -98,12 +98,30 @@ Each replica supports exactly one session.
 Event kind: `connect`
 
 ```
-{ type: "connect", version: number, requestId: string, replicaId: string }
+{ type: "connect", version: number, requestId: string, replicaId: string, sinceVersion?: number }
 ```
 
-Ack: `Ack<{ root: object }, "VersionMismatchError">`
+Ack: `Ack<RootSync, "VersionMismatchError">` where
+
+```
+type RootSync =
+  | { mode: "full", root: object, version: number }
+  | { mode: "delta", ops: WriteOp[], version: number }
+```
 
 The database must reject the connection if it does not support the requested `version`. All subsequent events must include `sessionId`. Events without a valid `sessionId` are rejected.
+
+#### Reconnect (delta sync)
+
+The database maintains a monotonic root version counter plus a bounded log of the root ops (`root.set`/`root.delete` only — collections and blobs are unaffected, see below) that produced each version. A replica that has connected before includes `sinceVersion` — its last known root version — on its next `connect`.
+
+If the database can serve every op after `sinceVersion` from its retained log, it responds `mode: "delta"` with just those ops; the replica applies them to the root it already has (via the same reducer it uses for `replicated-write`) instead of replacing it wholesale. Otherwise — no `sinceVersion` (first-ever connect), the gap is older than the log retains, or `sinceVersion` is ahead of the current version (e.g. the database process restarted and its in-memory counter reset) — it responds `mode: "full"` with the whole document, exactly as every connect did before this section existed. `mode: "delta"` with an empty `ops` array is a valid response meaning nothing changed since `sinceVersion`.
+
+A single scalar counter (not a version vector) is sufficient here: this database has one canonical in-memory root per process, and every root write is serialized through the same mutex before it's recorded, so there is no concurrent-writer scenario to reconcile — just one linear history to replay a suffix of.
+
+Only root ops are versioned. Collections use their own subscribe/fetch-range protocol (a replica only holds collections it's subscribed to, and a fresh subscribe always returns the current full item set — there's no "whole collection resent on reconnect" problem to solve), and blobs are read on demand via `blob.read`.
+
+`replicated-write` carries `version` alongside `op` for root ops (omitted for collection/blob ops), so a connected replica's known version stays current as writes arrive, not just at connect time.
 
 ### Disconnect
 
@@ -177,7 +195,7 @@ Root writes are last-writer-wins.
 { type: "root.set", path: string[], value: Json }
 ```
 
-Ack: `Ack`
+Ack: `Ack<{ version: number }>` — `version` is the root version this write produced (see "Reconnect (delta sync)" above). `replicated-write` broadcasts of this op carry the same `version`.
 
 ### Collection
 
@@ -283,9 +301,10 @@ Carried by `db-update` events (server -> replica). These are server-initiated an
 
 Instructs all connected replicas to tear down their current session and establish a new one. Upon receiving `reconnect`, a replica must:
 
-1. Send `disconnect` and await the ack.
-2. Send `connect` with the protocol version to establish a new session.
-3. Replace all local state with the fresh root and empty collections/blobs from the connect ack.
+1. Note its last known root version (captured before step 2, since disconnecting clears session state).
+2. Send `disconnect` and await the ack.
+3. Send `connect` with the protocol version and the version noted in step 1 as `sinceVersion`, to establish a new session while giving the database a chance to serve a delta (see "Reconnect (delta sync)" above).
+4. Apply the connect ack's `RootSync` — replace the root wholesale for `mode: "full"`, or fold `ops` onto the existing root for `mode: "delta"` — and reset collections/blobs to empty.
 
 The server broadcasts `reconnect` when an external process has modified database state in a way that requires replicas to re-sync.
 

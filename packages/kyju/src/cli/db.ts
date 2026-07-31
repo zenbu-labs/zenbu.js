@@ -18,11 +18,12 @@ import {
 } from "../v2/db/helpers";
 import { handleWrite } from "../v2/db/handlers/write";
 import { makeRootCache } from "../v2/db/root-cache";
+import { makeRootVersionLog } from "../v2/db/root-version-log";
 import type { KyjuJSON, WriteOp } from "../v2/shared";
 
 const DEFAULT_CONFIG: Omit<
   DbConfig,
-  "dbPath" | "tmpDir" | "maxPageSize" | "checkReferences"
+  "dbPath" | "tmpDir" | "maxPageSize" | "checkReferences" | "rootOpLogCapacity"
 > = {
   rootName: "root",
   collectionsDirName: "collections",
@@ -43,6 +44,9 @@ const makeConfig = (dbPath: string): DbConfig => {
     tmpDir: nodePath.join(resolved, ".tmp"),
     maxPageSize: 1024 * 1024,
     checkReferences: false,
+    // The CLI runs one write and exits — no replica ever reconnects
+    // against this process, so the op log has nothing to serve.
+    rootOpLogCapacity: 0,
   };
 };
 
@@ -336,6 +340,7 @@ const opCmd = Command.make(
         blobMutex: yield* Effect.makeSemaphore(1),
         dbSend: () => {},
         rootCache: yield* makeRootCache(fs, config, rootMutex),
+        rootVersionLog: yield* makeRootVersionLog(config.rootOpLogCapacity),
       };
 
       yield* handleWrite(ctx, {
