@@ -494,3 +494,62 @@ describe("useDb path-keyed subscriptions (#31)", () => {
     expect(renderCount).toBeGreaterThan(afterInitial);
   });
 });
+
+const byIdSchema = createSchema({
+  app: f
+    .object({
+      byId: zod.record(zod.string(), zod.object({ title: zod.string() })),
+    })
+    .default({ byId: { a: { title: "first" } } }),
+});
+
+type ByIdSchema = InferSchema<typeof byIdSchema>;
+
+const byIdReact = createKyjuReact<ByIdSchema>();
+
+function makeByIdWrapper(ctx: { client: any; replica: any }) {
+  return function Wrapper({ children }: { children: ReactNode }) {
+    return createElement(byIdReact.KyjuProvider, {
+      client: ctx.client,
+      replica: ctx.replica,
+      children,
+    });
+  };
+}
+
+describe("useDb pruneToLeafPaths shape-vs-traversal regression (#31)", () => {
+  it("re-renders when a key is added under an object whose keys AND a leaf under a sibling key are both read", async () => {
+    const ctx = await setup({ schema: byIdSchema });
+    cleanup = ctx.cleanup;
+
+    let renderCount = 0;
+    const { result } = renderHook(
+      () => {
+        renderCount++;
+        return byIdReact.useDb((root) => {
+          // Joined into a primitive string (rather than returning the
+          // fresh `Object.keys()` array itself) so `shallowEqual` can
+          // correctly recognize repeated snapshots as equal.
+          const ids = Object.keys(root.app.byId).sort().join(",");
+          return { ids, aTitle: root.app.byId.a.title };
+        });
+      },
+      { wrapper: makeByIdWrapper(ctx) },
+    );
+
+    await act(async () => { await delay(20); });
+    expect(result.current.ids).toBe("a");
+    expect(result.current.aTitle).toBe("first");
+    const afterInitial = renderCount;
+
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        root.app.byId.b = { title: "second" };
+      });
+      await delay(20);
+    });
+
+    expect(result.current.ids).toBe("a,b");
+    expect(renderCount).toBeGreaterThan(afterInitial);
+  });
+});

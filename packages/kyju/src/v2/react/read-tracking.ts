@@ -28,13 +28,19 @@
 const isPlainObjectOrArray = (value: unknown): value is Record<string, unknown> | unknown[] =>
   value !== null && typeof value === "object";
 
+/** A path recorded by the `get` trap while descending toward a leaf value
+ * ("traversal") is a different kind of dependency than one recorded by
+ * `has`/`ownKeys` because the selector inspected an object's key set
+ * ("shape") — see `pruneToLeafPaths`. */
+export type TrackedPath = { path: string[]; origin: "traversal" | "shape" };
+
 export function createReadTrackingProxy<T>(root: T): {
   proxy: T;
-  getPaths: () => string[][];
+  getPaths: () => TrackedPath[];
   /** Maps a proxy this tracker minted back to the real value it wraps. */
   rawByProxy: WeakMap<object, unknown>;
 } {
-  const paths: string[][] = [];
+  const paths: TrackedPath[] = [];
   const rawByProxy = new WeakMap<object, unknown>();
 
   const wrap = (value: unknown, path: string[]): any => {
@@ -49,15 +55,15 @@ export function createReadTrackingProxy<T>(root: T): {
         // this proxy, so the engine's own element/length reads inside
         // them still go through our traps and get recorded normally.
         if (typeof result === "function") return result;
-        paths.push(nextPath);
+        paths.push({ path: nextPath, origin: "traversal" });
         return wrap(result, nextPath);
       },
       has(target, prop) {
-        if (typeof prop !== "symbol") paths.push(path);
+        if (typeof prop !== "symbol") paths.push({ path, origin: "shape" });
         return Reflect.has(target, prop);
       },
       ownKeys(target) {
-        paths.push(path);
+        paths.push({ path, origin: "shape" });
         return Reflect.ownKeys(target);
       },
     });
@@ -109,24 +115,49 @@ export function unwrapTracked(value: unknown, rawByProxy: WeakMap<object, unknow
   return changed ? out : value;
 }
 
-/** Keep only the deepest path along each accessed branch: if `["a"]` and
- * `["a","b"]` were both recorded, the selector's actual dependency is the
- * more specific `["a","b"]` — watching the shallower prefix too would only
- * cause extra, unrelated-write false-positive notifications (a sibling
- * write under `a` reclones `a` without touching `a.b`). */
-export function pruneToLeafPaths(paths: string[][]): string[][] {
+/** Keep only the deepest path along each *traversal* branch: if `["a"]` and
+ * `["a","b"]` were both recorded by the `get` trap while descending, the
+ * selector's actual dependency is the more specific `["a","b"]` — watching
+ * the shallower prefix too would only cause extra, unrelated-write
+ * false-positive notifications (a sibling write under `a` reclones `a`
+ * without touching `a.b`).
+ *
+ * A `"shape"` path (from `has`/`ownKeys` — `in`, `Object.keys`, spread)
+ * means the selector depends on that object's *key set*, not on any
+ * particular leaf beneath it. A key added/removed under that object
+ * changes its reference without necessarily changing the value at any
+ * leaf path recorded under the same prefix, so a shape path is never
+ * pruned by a deeper traversal path — it's always kept as its own
+ * independent watched path. */
+export function pruneToLeafPaths(paths: TrackedPath[]): string[][] {
   const isPrefixOf = (a: string[], b: string[]): boolean =>
     a.length < b.length && a.every((seg, i) => seg === b[i]);
 
   const seen = new Set<string>();
-  const unique: string[][] = [];
+  const unique: TrackedPath[] = [];
   for (const p of paths) {
-    const key = JSON.stringify(p);
+    const key = `${p.origin}:${JSON.stringify(p.path)}`;
     if (!seen.has(key)) {
       seen.add(key);
       unique.push(p);
     }
   }
 
-  return unique.filter((p) => !unique.some((q) => q !== p && isPrefixOf(p, q)));
+  const traversalPaths = unique.filter((p) => p.origin === "traversal");
+
+  const kept = unique.filter((p) => {
+    if (p.origin === "shape") return true;
+    return !traversalPaths.some((q) => q !== p && isPrefixOf(p.path, q.path));
+  });
+
+  const dedupedKeys = new Set<string>();
+  const result: string[][] = [];
+  for (const p of kept) {
+    const key = JSON.stringify(p.path);
+    if (!dedupedKeys.has(key)) {
+      dedupedKeys.add(key);
+      result.push(p.path);
+    }
+  }
+  return result;
 }
