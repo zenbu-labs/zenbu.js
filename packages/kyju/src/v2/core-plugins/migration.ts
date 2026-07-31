@@ -1,6 +1,6 @@
 import type { DbPlugin } from "../db/handlers/plugins";
 import type { KyjuMigration, MigrationOp, SectionConfig } from "../migrations";
-import { applyOperations } from "../migrations";
+import { applyOperations, validateMigrationResult } from "../migrations";
 
 export const migrationPlugin = (migrations: KyjuMigration[]): DbPlugin => ({
   name: "kyjuMigrator",
@@ -20,14 +20,6 @@ export const migrationPlugin = (migrations: KyjuMigration[]): DbPlugin => ({
       const migration = migrations[v]!;
       const ops: MigrationOp[] = migration.operations ?? [];
 
-      const removeOps = ops.filter(
-        (o) =>
-          o.op === "remove" && (o.kind === "collection" || o.kind === "blob"),
-      );
-      for (const op of removeOps) {
-        await (client as any)[op.key]?.delete?.();
-      }
-
       const currentRoot = client.readRoot() as Record<string, any>;
 
       const apply = (data: Record<string, any>) => applyOperations(data, ops);
@@ -39,7 +31,26 @@ export const migrationPlugin = (migrations: KyjuMigration[]): DbPlugin => ({
         newRoot = apply(currentRoot);
       }
 
-      await client.update(() => newRoot as any);
+      const validatedRoot = validateMigrationResult({
+        result: newRoot,
+        ops,
+        target: "Root",
+        version: v + 1,
+        custom: Boolean(migration.migrate),
+      });
+
+      // Deletes resolve each id through the root pointer, so they have to
+      // run before the write below — but after validation, so a rejected
+      // step never destroys storage the root still points at.
+      const removeOps = ops.filter(
+        (o) =>
+          o.op === "remove" && (o.kind === "collection" || o.kind === "blob"),
+      );
+      for (const op of removeOps) {
+        await (client as any)[op.key]?.delete?.();
+      }
+
+      await client.update(() => validatedRoot as any);
 
       const addCollectionOps = ops.filter(
         (o): o is Extract<MigrationOp, { op: "add"; kind: "collection" }> =>
@@ -97,14 +108,6 @@ export const runSectionMigrations = async (args: {
     const migration = migrations[v]!;
     const ops: MigrationOp[] = migration.operations ?? [];
 
-    const removeOps = ops.filter(
-      (o) =>
-        o.op === "remove" && (o.kind === "collection" || o.kind === "blob"),
-    );
-    for (const op of removeOps) {
-      await (client as any)[name]?.[op.key]?.delete?.();
-    }
-
     const currentRoot = client.readRoot() as Record<string, any>;
     const sectionData = currentRoot?.[name] ?? {};
 
@@ -117,8 +120,27 @@ export const runSectionMigrations = async (args: {
       newSectionData = apply(sectionData);
     }
 
+    const validatedSectionData = validateMigrationResult({
+      result: newSectionData,
+      ops,
+      target: `Section "${name}"`,
+      version: v + 1,
+      custom: Boolean(migration.migrate),
+    });
+
+    // Deletes resolve each id through the section's pointer, so they have
+    // to run before the write below — but after validation, so a rejected
+    // step never destroys storage the section still points at.
+    const removeOps = ops.filter(
+      (o) =>
+        o.op === "remove" && (o.kind === "collection" || o.kind === "blob"),
+    );
+    for (const op of removeOps) {
+      await (client as any)[name]?.[op.key]?.delete?.();
+    }
+
     await client.update((r: any) => {
-      r[name] = newSectionData;
+      r[name] = validatedSectionData;
     });
 
     const addCollectionOps = ops.filter(
