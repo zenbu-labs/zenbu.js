@@ -116,11 +116,22 @@ export function validateMigrationResult(args: {
   }
 
   const record = result as Record<string, any>;
+
+  // `applyOperations` runs ops in order, so only the last add/remove for a
+  // key describes the state it should end in. Testing each op on its own
+  // would reject a legitimate remove-then-re-add — which is the only way to
+  // actually change a field's kind, since `alter`'s `kindChanged` doesn't
+  // move storage — and refuse to open the DB over it.
+  const finalOpByKey = new Map<string, MigrationOp>();
+  for (const op of ops) {
+    if (op.op === "add" || op.op === "remove") finalOpByKey.set(op.key, op);
+  }
+
   const missing: string[] = [];
   const leftover: string[] = [];
-  for (const op of ops) {
-    if (op.op === "add" && !(op.key in record)) missing.push(op.key);
-    else if (op.op === "remove" && op.key in record) leftover.push(op.key);
+  for (const [key, op] of finalOpByKey) {
+    if (op.op === "add" && !(key in record)) missing.push(key);
+    else if (op.op === "remove" && key in record) leftover.push(key);
   }
   if (missing.length === 0 && leftover.length === 0) return record;
 

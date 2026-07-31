@@ -12,7 +12,7 @@ import type {
   MigrationOp,
   SectionConfig,
 } from "../src/v2/migrations";
-import { validateMigrationResult } from "../src/v2/migrations";
+import { applyOperations, validateMigrationResult } from "../src/v2/migrations";
 import { VERSION } from "../src/v2/shared";
 
 function tmpDbPath() {
@@ -192,6 +192,62 @@ describe("validateMigrationResult", () => {
         custom: false,
       }),
     ).toBe(result);
+  });
+
+  it("accepts remove-then-re-add of the same key", () => {
+    // The only way to change a field's kind: drop it and add it back.
+    // Ops apply in order, so the key legitimately survives.
+    const ops: MigrationOp[] = [
+      { op: "remove", key: "avatar", kind: "data" },
+      { op: "add", key: "avatar", kind: "blob", debugName: "avatar" },
+    ];
+    const applied = applyOperations({ avatar: "old", other: 1 }, ops);
+    expect("avatar" in applied).toBe(true);
+
+    expect(
+      validateMigrationResult({
+        result: applied,
+        ops,
+        target: "Root",
+        version: 1,
+        custom: false,
+      }),
+    ).toBe(applied);
+  });
+
+  it("accepts add-then-remove of the same key", () => {
+    const ops: MigrationOp[] = [
+      { op: "add", key: "temp", kind: "data", hasDefault: true, default: 0 },
+      { op: "remove", key: "temp", kind: "data" },
+    ];
+    const applied = applyOperations({ keep: 1 }, ops);
+    expect("temp" in applied).toBe(false);
+
+    expect(
+      validateMigrationResult({
+        result: applied,
+        ops,
+        target: "Root",
+        version: 1,
+        custom: false,
+      }),
+    ).toBe(applied);
+  });
+
+  it("still rejects a migrate() that drops a re-added key", () => {
+    const ops: MigrationOp[] = [
+      { op: "remove", key: "avatar", kind: "data" },
+      { op: "add", key: "avatar", kind: "blob", debugName: "avatar" },
+    ];
+    expect(() =>
+      validateMigrationResult({
+        result: { other: 1 },
+        ops,
+        target: "Root",
+        version: 1,
+        custom: true,
+      }),
+    ).toThrow(/missing added key\(s\): avatar/);
   });
 
   it("ignores alter ops, whose effect is conditional by design", () => {
