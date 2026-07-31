@@ -409,16 +409,28 @@ export class ServiceRuntime {
 
     for (const [slotKey, slot] of this.slots) {
       if (slot.status !== "ready" || !slot.instance) continue;
-      const proto = Object.getPrototypeOf(slot.instance);
       const methods: Record<string, (...args: any[]) => any> = {};
 
-      for (const name of Object.getOwnPropertyNames(proto)) {
-        if (SERVICE_BASE_METHODS.has(name)) continue;
-        if (name.startsWith("_")) continue;
-        const desc = Object.getOwnPropertyDescriptor(proto, name);
-        if (!desc || typeof desc.value !== "function") continue;
-        const instance = slot.instance as any;
-        methods[name] = (...args: any[]) => instance[name](...args);
+      // Walk the whole prototype chain, not just the instance's immediate
+      // prototype. A service that extends another service inherits its
+      // methods, and the generated types include them (`keyof` sees
+      // inherited members), so the router has to serve them or the two
+      // disagree. Stops at `Service.prototype`, whose members are framework
+      // internals. Nearest prototype is visited first, so an override wins.
+      for (
+        let proto = Object.getPrototypeOf(slot.instance);
+        proto && proto !== Service.prototype && proto !== Object.prototype;
+        proto = Object.getPrototypeOf(proto)
+      ) {
+        for (const name of Object.getOwnPropertyNames(proto)) {
+          if (SERVICE_BASE_METHODS.has(name)) continue;
+          if (name.startsWith("_")) continue;
+          if (Object.prototype.hasOwnProperty.call(methods, name)) continue;
+          const desc = Object.getOwnPropertyDescriptor(proto, name);
+          if (!desc || typeof desc.value !== "function") continue;
+          const instance = slot.instance as any;
+          methods[name] = (...args: any[]) => instance[name](...args);
+        }
       }
 
       if (Object.keys(methods).length === 0) continue;
