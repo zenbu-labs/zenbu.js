@@ -374,3 +374,123 @@ describe("useDb nested array reactivity", () => {
     expect(renderCount).toBeGreaterThan(afterInitial);
   });
 });
+
+const nestedSchema = createSchema({
+  app: f
+    .object({
+      settings: zod.object({ theme: zod.string() }),
+      other: zod.number(),
+    })
+    .default({ settings: { theme: "light" }, other: 0 }),
+  title: zod.string().default("untitled"),
+});
+
+type NestedSchema = InferSchema<typeof nestedSchema>;
+
+const nestedReact = createKyjuReact<NestedSchema>();
+
+function makeNestedWrapper(ctx: { client: any; replica: any }) {
+  return function Wrapper({ children }: { children: ReactNode }) {
+    return createElement(nestedReact.KyjuProvider, {
+      client: ctx.client,
+      replica: ctx.replica,
+      children,
+    });
+  };
+}
+
+describe("useDb path-keyed subscriptions (#31)", () => {
+  it("re-renders when the selected nested object (or a descendant) changes", async () => {
+    const ctx = await setup({ schema: nestedSchema });
+    cleanup = ctx.cleanup;
+
+    let renderCount = 0;
+    const { result } = renderHook(
+      () => {
+        renderCount++;
+        return nestedReact.useDb((root) => root.app.settings);
+      },
+      { wrapper: makeNestedWrapper(ctx) },
+    );
+
+    await act(async () => { await delay(20); });
+    expect(result.current.theme).toBe("light");
+    const afterInitial = renderCount;
+
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        root.app.settings.theme = "dark";
+      });
+      await delay(20);
+    });
+
+    expect(result.current.theme).toBe("dark");
+    expect(renderCount).toBeGreaterThan(afterInitial);
+  });
+
+  it("does NOT re-render when a sibling field changes", async () => {
+    const ctx = await setup({ schema: nestedSchema });
+    cleanup = ctx.cleanup;
+
+    let renderCount = 0;
+    const { result } = renderHook(
+      () => {
+        renderCount++;
+        return nestedReact.useDb((root) => root.app.settings);
+      },
+      { wrapper: makeNestedWrapper(ctx) },
+    );
+
+    await act(async () => { await delay(20); });
+    const afterInitial = renderCount;
+
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        root.app.other = 42;
+      });
+      await delay(20);
+    });
+
+    // Value is unchanged; a stray notify would still not flip the
+    // returned object (shallowEqual), but render count is the more
+    // direct signal that the write-anywhere-in-app doesn't even trigger
+    // a re-check for this hook.
+    expect(result.current.theme).toBe("light");
+    expect(renderCount).toBe(afterInitial);
+
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        (root as any).unrelated = "noise";
+      });
+      await delay(20);
+    });
+    expect(renderCount).toBe(afterInitial);
+  });
+
+  it("identity selector (`root => root`) still re-renders on any change", async () => {
+    const ctx = await setup({ schema: nestedSchema });
+    cleanup = ctx.cleanup;
+
+    let renderCount = 0;
+    const { result } = renderHook(
+      () => {
+        renderCount++;
+        return nestedReact.useDb((root) => root);
+      },
+      { wrapper: makeNestedWrapper(ctx) },
+    );
+
+    await act(async () => { await delay(20); });
+    const afterInitial = renderCount;
+
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        root.app.other = 99;
+      });
+      await delay(20);
+    });
+
+    expect((result.current as any).app.other).toBe(99);
+    expect(renderCount).toBeGreaterThan(afterInitial);
+  });
+});

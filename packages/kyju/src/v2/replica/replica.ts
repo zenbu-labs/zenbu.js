@@ -24,6 +24,7 @@ import {
 import {
   applyState,
   deleteAtPath,
+  getAtPath,
   makeRequestAwaiter,
   requireConnected,
   setAtPath,
@@ -591,28 +592,78 @@ export const createReplica = (args: CreateReplicaArgs) => {
   // reactive read (`useDb`, `useCollection`, `client.*.subscribe`) routes
   // through here; a fiber-per-subscriber meant O(subscribers) scheduler
   // overhead per write plus async teardown that leaked under mount churn.
-  const listeners = new Set<(state: ClientState) => void>();
+  //
+  // Path-keyed filtering (zenbu.js#31): a listener may additionally supply
+  // `getPaths`, a thunk returning the root paths it currently depends on
+  // (evaluated fresh on every change, since a selector's dependencies can
+  // shift between renders). When present, the listener is only invoked if
+  // one of those paths' value actually changed. `getPaths` returning `null`
+  // (or omitted entirely) means "depends on everything" and always fires —
+  // this is the back-compat default every pre-existing caller gets.
+  //
+  // The filter works because `setAtPath`/`deleteAtPath` only clone
+  // containers along the write path; a path outside that chain keeps its
+  // prior object identity, so comparing `getAtPath(prevRoot, path)` against
+  // `getAtPath(nextRoot, path)` with `Object.is` is a correct, O(depth)
+  // "did this change" check — no separate diffing pass over the document.
+  type Listener = {
+    cb: (state: ClientState) => void;
+    getPaths?: () => string[][] | null;
+  };
+  const listeners = new Set<Listener>();
+
+  const listenerShouldFire = (
+    prior: ClientState,
+    next: ClientState,
+    getPaths: (() => string[][] | null) | undefined,
+  ): boolean => {
+    if (!getPaths) return true;
+    const paths = getPaths();
+    if (paths === null) return true;
+    if (prior.kind !== next.kind) return true; // connect/disconnect transitions always propagate
+    if (next.kind === "disconnected") return false;
+    const prevRoot = (prior as ConnectedState).root;
+    const nextRoot = next.root;
+    for (const path of paths) {
+      if (!Object.is(getAtPath(prevRoot, path), getAtPath(nextRoot, path))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let priorNotifiedState: ClientState = { kind: "disconnected" };
   Effect.runFork(
     Stream.runForEach(stateRef.changes, (state) =>
       // Snapshot the set so a listener that (un)subscribes mid-notify
       // can't perturb the iteration, and isolate listener throws.
       Effect.sync(() => {
-        for (const l of Array.from(listeners)) {
+        const prior = priorNotifiedState;
+        priorNotifiedState = state;
+        for (const entry of Array.from(listeners)) {
           try {
-            l(state);
+            if (listenerShouldFire(prior, state, entry.getPaths)) {
+              entry.cb(state);
+            }
           } catch {}
         }
       }),
     ),
   );
 
-  const subscribe = (cb: (state: ClientState) => void): (() => void) => {
-    listeners.add(cb);
+  const subscribe = (
+    cb: (state: ClientState) => void,
+    getPaths?: () => string[][] | null,
+  ): (() => void) => {
+    const entry: Listener = { cb, getPaths };
+    listeners.add(entry);
     // Replay the current value once — mirrors `SubscriptionRef.changes`'
     // emit-current-then-changes contract that lazy-init callers rely on.
+    // The initial replay always fires regardless of `getPaths`: it's not a
+    // change notification, it's the subscriber's first read.
     cb(Effect.runSync(Ref.get(stateRef)));
     return () => {
-      listeners.delete(cb);
+      listeners.delete(entry);
     };
   };
 

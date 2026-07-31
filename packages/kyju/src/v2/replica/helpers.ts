@@ -195,6 +195,24 @@ export const deleteAtPath = ({
 
 export type ConnectedState = Extract<ClientState, { kind: "connected" }>;
 
+/**
+ * Walk `path` down a JSON value, returning `undefined` on any missing
+ * intermediate. Shared by client field access and by the replica's
+ * path-keyed subscription filter (zenbu.js#31), which relies on the fact
+ * that `setAtPath`/`deleteAtPath` only clone containers along the write
+ * path — the value at an unrelated path keeps its old object identity, so
+ * `Object.is`-comparing the result of this walk before/after a write is a
+ * cheap, correct "did this path change" check.
+ */
+export const getAtPath = (root: unknown, path: string[]): unknown => {
+  let current: unknown = root;
+  for (const key of path) {
+    if (current == null) return undefined;
+    current = (current as Record<string, unknown>)[key];
+  }
+  return current;
+};
+
 export const requireConnected = ({ ref }: { ref: Ref.Ref<ClientState> }) =>
   Effect.gen(function* () {
     const state = yield* Ref.get(ref);

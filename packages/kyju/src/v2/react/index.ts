@@ -13,6 +13,7 @@ import {
 import type { CollectionState, ClientState, ClientEvent, KyjuJSON } from "../shared";
 import type { SchemaShape, InferRoot, CollectionRefBrand, InferCollectionItem } from "../db/schema";
 import type { ClientProxy } from "../client/client";
+import { createReadTrackingProxy, pruneToLeafPaths, unwrapTracked } from "./read-tracking";
 
 export type CollectionResult<Item> = {
   items: Item[];
@@ -23,7 +24,7 @@ export type CollectionResult<Item> = {
 
 type Replica = {
   getState: () => ClientState;
-  subscribe: (cb: (state: ClientState) => void) => () => void;
+  subscribe: (cb: (state: ClientState) => void, getPaths?: () => string[][] | null) => () => void;
   postMessage: (event: ClientEvent) => Promise<void>;
   onCollectionConcat: (collectionId: string, cb: (data: { collection: CollectionState; newItems: unknown[] }) => void) => void;
   offCollectionConcat: (collectionId: string, cb: (data: { collection: CollectionState; newItems: unknown[] }) => void) => void;
@@ -79,9 +80,18 @@ export function createKyjuReact<
     isEqualRef.current = isEqual;
 
     const cacheRef = useRef<{ output: T } | null>(null);
+    // Paths the selector touched on its most recent run (zenbu.js#31). Read
+    // by `getPaths` below — a thunk, not a snapshot — because the fiber
+    // that decides whether to notify calls it fresh on every write, and a
+    // selector's dependencies can shift between renders (conditional
+    // access). `null` means "no selector" or "selector depends on the
+    // whole root" (see the `sel === undefined` and identity-return cases
+    // in `getSnapshot`), and always fires — matching the old
+    // fire-on-every-change behavior for those cases.
+    const watchedPathsRef = useRef<string[][] | null>(null);
 
     const subscribe = useCallback(
-      (cb: () => void) => replica.subscribe(() => cb()),
+      (cb: () => void) => replica.subscribe(() => cb(), () => watchedPathsRef.current),
       [replica],
     );
 
@@ -90,8 +100,25 @@ export function createKyjuReact<
       if (state.kind !== "connected") return undefined;
       const root = state.root as Root;
       const sel = selectorRef.current;
-      if (!sel) return root;
-      const next = sel(root);
+      if (!sel) {
+        watchedPathsRef.current = null;
+        return root;
+      }
+      const { proxy, getPaths, rawByProxy } = createReadTrackingProxy(root);
+      const selectorResult = sel(proxy as Root);
+      // Unwrap any tracking-proxy references in the result back to plain
+      // data before it's cached or returned — the proxy only exists to
+      // observe access during this call. Returning it directly would mint
+      // a fresh, never-equal object every render (see the module doc on
+      // `unwrapTracked`).
+      const next = unwrapTracked(selectorResult, rawByProxy) as T;
+      // `next === root` means the selector returned the tracking proxy
+      // itself untouched (e.g. `root => root`) — no `get` trap fired to
+      // record a dependency, but the result really does depend on the
+      // whole root.
+      watchedPathsRef.current = next === (root as unknown as T)
+        ? null
+        : pruneToLeafPaths(getPaths());
       const cache = cacheRef.current;
       if (cache != null) {
         const eq = isEqualRef.current ?? shallowEqual;
