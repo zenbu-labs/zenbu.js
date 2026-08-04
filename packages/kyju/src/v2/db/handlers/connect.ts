@@ -33,9 +33,6 @@ export const handleConnect = (
       }
 
       const sessionId = nanoid();
-      // Read from the in-memory cache, not disk: a connecting/reconnecting
-      // replica must observe in-flight writes that haven't flushed yet.
-      const root = yield* ctx.rootCache.read();
 
       const session: Session = {
         sessionId,
@@ -49,12 +46,35 @@ export const handleConnect = (
         return next;
       });
 
+      // Delta sync (zenbu.js#29): held under `rootMutex` — the same
+      // critical section `handleWrite`'s root.set/root.delete cases use —
+      // so the ops/root snapshot below and the version it's paired with
+      // can never straddle a concurrent write.
+      const sync = yield* ctx.rootMutex.withPermits(1)(
+        Effect.gen(function* () {
+          if (msg.sinceVersion !== undefined) {
+            const ops = yield* ctx.rootVersionLog.getOpsSince(msg.sinceVersion);
+            if (ops !== null) {
+              const version = yield* ctx.rootVersionLog.getVersion();
+              return { mode: "delta" as const, ops, version };
+            }
+            // Gap too old (or version regressed) — fall through to full.
+          }
+          // Read from the in-memory cache, not disk: a connecting/
+          // reconnecting replica must observe in-flight writes that
+          // haven't flushed yet.
+          const root = yield* ctx.rootCache.read();
+          const version = yield* ctx.rootVersionLog.getVersion();
+          return { mode: "full" as const, root, version };
+        }),
+      );
+
       sendAck({
         session,
         ack: makeAck({
           requestId: msg.requestId,
           sessionId,
-          data: { root },
+          data: sync,
         }),
       });
     }),

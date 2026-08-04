@@ -11,11 +11,26 @@ type ProxyDeps = {
 export const createProxy = <T extends Record<string, any>>(
   deps: ProxyDeps,
 ): RouterProxy<T> => {
+  // Each proxy node owns a cache of its children, keyed by the accessed
+  // property name. Callers routinely re-traverse the same method path on
+  // every call (`client.users.get(id)` in a loop, or re-read on every
+  // render), and without caching every `.get` walk allocates a fresh Proxy
+  // + path array per segment even though the resulting node is otherwise
+  // identical. Caching makes repeated traversal of the same path return
+  // the exact same node, so only the terminal `apply` (one request per
+  // call, which must stay unique) still allocates.
   const makeProxy = (currentPath: string[]): any => {
+    const children = new Map<string, any>();
+
     return new Proxy(function () {}, {
       get(_target, prop, _receiver) {
         if (typeof prop === "symbol") return undefined;
-        return makeProxy([...currentPath, prop as string]);
+        const key = prop as string;
+        const cached = children.get(key);
+        if (cached !== undefined) return cached;
+        const child = makeProxy([...currentPath, key]);
+        children.set(key, child);
+        return child;
       },
       apply(_target, _thisArg, args: unknown[]) {
         const id = nanoid();

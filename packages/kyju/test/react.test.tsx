@@ -374,3 +374,271 @@ describe("useDb nested array reactivity", () => {
     expect(renderCount).toBeGreaterThan(afterInitial);
   });
 });
+
+const nestedSchema = createSchema({
+  app: f
+    .object({
+      settings: zod.object({ theme: zod.string() }),
+      other: zod.number(),
+    })
+    .default({ settings: { theme: "light" }, other: 0 }),
+  title: zod.string().default("untitled"),
+});
+
+type NestedSchema = InferSchema<typeof nestedSchema>;
+
+const nestedReact = createKyjuReact<NestedSchema>();
+
+function makeNestedWrapper(ctx: { client: any; replica: any }) {
+  return function Wrapper({ children }: { children: ReactNode }) {
+    return createElement(nestedReact.KyjuProvider, {
+      client: ctx.client,
+      replica: ctx.replica,
+      children,
+    });
+  };
+}
+
+describe("useDb path-keyed subscriptions (#31)", () => {
+  it("re-renders when the selected nested object (or a descendant) changes", async () => {
+    const ctx = await setup({ schema: nestedSchema });
+    cleanup = ctx.cleanup;
+
+    let renderCount = 0;
+    const { result } = renderHook(
+      () => {
+        renderCount++;
+        return nestedReact.useDb((root) => root.app.settings);
+      },
+      { wrapper: makeNestedWrapper(ctx) },
+    );
+
+    await act(async () => { await delay(20); });
+    expect(result.current.theme).toBe("light");
+    const afterInitial = renderCount;
+
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        root.app.settings.theme = "dark";
+      });
+      await delay(20);
+    });
+
+    expect(result.current.theme).toBe("dark");
+    expect(renderCount).toBeGreaterThan(afterInitial);
+  });
+
+  it("does NOT re-render when a sibling field changes", async () => {
+    const ctx = await setup({ schema: nestedSchema });
+    cleanup = ctx.cleanup;
+
+    let renderCount = 0;
+    const { result } = renderHook(
+      () => {
+        renderCount++;
+        return nestedReact.useDb((root) => root.app.settings);
+      },
+      { wrapper: makeNestedWrapper(ctx) },
+    );
+
+    await act(async () => { await delay(20); });
+    const afterInitial = renderCount;
+
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        root.app.other = 42;
+      });
+      await delay(20);
+    });
+
+    // Value is unchanged; a stray notify would still not flip the
+    // returned object (shallowEqual), but render count is the more
+    // direct signal that the write-anywhere-in-app doesn't even trigger
+    // a re-check for this hook.
+    expect(result.current.theme).toBe("light");
+    expect(renderCount).toBe(afterInitial);
+
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        (root as any).unrelated = "noise";
+      });
+      await delay(20);
+    });
+    expect(renderCount).toBe(afterInitial);
+  });
+
+  it("identity selector (`root => root`) still re-renders on any change", async () => {
+    const ctx = await setup({ schema: nestedSchema });
+    cleanup = ctx.cleanup;
+
+    let renderCount = 0;
+    const { result } = renderHook(
+      () => {
+        renderCount++;
+        return nestedReact.useDb((root) => root);
+      },
+      { wrapper: makeNestedWrapper(ctx) },
+    );
+
+    await act(async () => { await delay(20); });
+    const afterInitial = renderCount;
+
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        root.app.other = 99;
+      });
+      await delay(20);
+    });
+
+    expect((result.current as any).app.other).toBe(99);
+    expect(renderCount).toBeGreaterThan(afterInitial);
+  });
+});
+
+const byIdSchema = createSchema({
+  app: f
+    .object({
+      byId: zod.record(zod.string(), zod.object({ title: zod.string() })),
+    })
+    .default({ byId: { a: { title: "first" } } }),
+});
+
+type ByIdSchema = InferSchema<typeof byIdSchema>;
+
+const byIdReact = createKyjuReact<ByIdSchema>();
+
+function makeByIdWrapper(ctx: { client: any; replica: any }) {
+  return function Wrapper({ children }: { children: ReactNode }) {
+    return createElement(byIdReact.KyjuProvider, {
+      client: ctx.client,
+      replica: ctx.replica,
+      children,
+    });
+  };
+}
+
+describe("useDb getSnapshot fast path (#31 perf)", () => {
+  it("does not re-run a stable selector when neither root nor selector changed", async () => {
+    const ctx = await setup({ schema: nestedSchema });
+    cleanup = ctx.cleanup;
+
+    let selectorCalls = 0;
+    // Stable reference across renders — the shape a `useCallback`-wrapped
+    // selector has, which is the documented remedy for a heavy selector.
+    const stableSelector = (root: any) => {
+      selectorCalls++;
+      return root.app.settings;
+    };
+
+    const { result, rerender } = renderHook(
+      () => nestedReact.useDb(stableSelector),
+      { wrapper: makeNestedWrapper(ctx) },
+    );
+
+    await act(async () => { await delay(20); });
+    expect(result.current.theme).toBe("light");
+    const callsAfterMount = selectorCalls;
+
+    // Re-renders with no store change must hit the fast path: the selector
+    // is NOT invoked again (no read-tracking proxy rebuilt).
+    rerender();
+    rerender();
+    expect(selectorCalls).toBe(callsAfterMount);
+
+    // A real store change falls through to a full recompute.
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        root.app.settings.theme = "dark";
+      });
+      await delay(20);
+    });
+    expect(result.current.theme).toBe("dark");
+    expect(selectorCalls).toBeGreaterThan(callsAfterMount);
+  });
+});
+
+describe("useDb returned-object stale-after-edit regression (#31)", () => {
+  it("re-renders on an edit to a field of the object the selector RETURNED, not just the field it matched on", async () => {
+    const ctx = await setup({ schema: arraySchema });
+    cleanup = ctx.cleanup;
+
+    // Seed two items so `.find` genuinely traverses and matches by id.
+    await ctx.client.update((root: any) => {
+      root.items = [
+        { id: "a", status: "idle" },
+        { id: "b", status: "idle" },
+      ];
+    });
+
+    let renderCount = 0;
+    const { result } = renderHook(
+      () => {
+        renderCount++;
+        // Classic pattern: select an element by id, then read a DIFFERENT
+        // field of that element. The `.find` predicate reads `.id`, but the
+        // component depends on the whole returned object.
+        const item = arrayReact.useDb((root) =>
+          root.items.find((m: any) => m.id === "b"),
+        );
+        return (item as any)?.status;
+      },
+      { wrapper: makeArrayWrapper(ctx) },
+    );
+
+    await act(async () => { await delay(20); });
+    expect(result.current).toBe("idle");
+    const afterInitial = renderCount;
+
+    // Edit a field of the RETURNED object that the selector never read.
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        const it = root.items.find((m: any) => m.id === "b");
+        it.status = "streaming";
+      });
+      await delay(20);
+    });
+
+    // Pre-fix: the returned object's path (`["items","1"]`) was pruned
+    // behind the deeper `["items","1","id"]` read, so this edit produced no
+    // notify and the hook stayed stuck on "idle".
+    expect(result.current).toBe("streaming");
+    expect(renderCount).toBeGreaterThan(afterInitial);
+  });
+});
+
+describe("useDb pruneToLeafPaths shape-vs-traversal regression (#31)", () => {
+  it("re-renders when a key is added under an object whose keys AND a leaf under a sibling key are both read", async () => {
+    const ctx = await setup({ schema: byIdSchema });
+    cleanup = ctx.cleanup;
+
+    let renderCount = 0;
+    const { result } = renderHook(
+      () => {
+        renderCount++;
+        return byIdReact.useDb((root) => {
+          // Joined into a primitive string (rather than returning the
+          // fresh `Object.keys()` array itself) so `shallowEqual` can
+          // correctly recognize repeated snapshots as equal.
+          const ids = Object.keys(root.app.byId).sort().join(",");
+          return { ids, aTitle: root.app.byId.a.title };
+        });
+      },
+      { wrapper: makeByIdWrapper(ctx) },
+    );
+
+    await act(async () => { await delay(20); });
+    expect(result.current.ids).toBe("a");
+    expect(result.current.aTitle).toBe("first");
+    const afterInitial = renderCount;
+
+    await act(async () => {
+      await ctx.client.update((root: any) => {
+        root.app.byId.b = { title: "second" };
+      });
+      await delay(20);
+    });
+
+    expect(result.current.ids).toBe("a,b");
+    expect(renderCount).toBeGreaterThan(afterInitial);
+  });
+});

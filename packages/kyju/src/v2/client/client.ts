@@ -19,6 +19,7 @@ import type {
   InferFieldType,
 } from "../db/schema";
 import { createRecordingProxy } from "./proxy";
+import { getAtPath as getAtPathShared } from "../replica/helpers";
 import { traceKyju } from "../trace";
 
 type ConnectedState = Extract<ClientState, { kind: "connected" }>;
@@ -191,7 +192,7 @@ export type ClientProxy<Shape extends SchemaShape> = {
 type EffectReplica = {
   postMessageEffect: (event: ClientEvent) => Effect.Effect<void, KyjuError>;
   getState: () => ClientState;
-  subscribe: (cb: (state: ClientState) => void) => () => void;
+  subscribe: (cb: (state: ClientState) => void, getPaths?: () => string[][] | null) => () => void;
   onCollectionConcat: (
     collectionId: string,
     cb: CollectionConcatCallback,
@@ -205,7 +206,7 @@ type EffectReplica = {
 type PromiseReplica = {
   postMessage: (event: ClientEvent) => Promise<void>;
   getState: () => ClientState;
-  subscribe: (cb: (state: ClientState) => void) => () => void;
+  subscribe: (cb: (state: ClientState) => void, getPaths?: () => string[][] | null) => () => void;
   onCollectionConcat: (
     collectionId: string,
     cb: CollectionConcatCallback,
@@ -220,7 +221,7 @@ function createClientCore<TShape extends SchemaShape>(
   send: (event: ClientEvent) => Effect.Effect<void, KyjuError>,
   replica: {
     getState: () => ClientState;
-    subscribe: (cb: (state: ClientState) => void) => () => void;
+    subscribe: (cb: (state: ClientState) => void, getPaths?: () => string[][] | null) => () => void;
     onCollectionConcat: (
       collectionId: string,
       cb: CollectionConcatCallback,
@@ -303,14 +304,7 @@ function createClientCore<TShape extends SchemaShape>(
 
   const getRoot = () => getConnectedState().root as Record<string, any>;
 
-  const getAtPath = (obj: any, path: string[]): any => {
-    let current = obj;
-    for (const key of path) {
-      if (current == null) return undefined;
-      current = current[key];
-    }
-    return current;
-  };
+  const getAtPath = (obj: any, path: string[]): any => getAtPathShared(obj, path);
 
   const isCollectionValue = (val: any): boolean =>
     val != null && typeof val === "object" && "collectionId" in val;
@@ -325,15 +319,22 @@ function createClientCore<TShape extends SchemaShape>(
     let prev: any;
     let initialized = false;
 
-    return replica.subscribe((state) => {
-      if (state.kind === "disconnected") return;
-      const value = getAtPath(state.root, path);
-      if (!initialized || !Object.is(prev, value)) {
-        prev = value;
-        initialized = true;
-        cb(value);
-      }
-    });
+    // The field's path is already known statically here, so we can pass
+    // it straight through to the replica's path-keyed subscription filter
+    // (zenbu.js#31) — this callback now only runs when a write actually
+    // touches `path` or a descendant, instead of on every state change.
+    return replica.subscribe(
+      (state) => {
+        if (state.kind === "disconnected") return;
+        const value = getAtPath(state.root, path);
+        if (!initialized || !Object.is(prev, value)) {
+          prev = value;
+          initialized = true;
+          cb(value);
+        }
+      },
+      () => [path],
+    );
   };
 
   const makeCollectionNode = (fieldKey: string): EffectCollectionNode<any> => {

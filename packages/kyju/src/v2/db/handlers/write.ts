@@ -83,6 +83,10 @@ const handleWriteImpl = (ctx: DbHandlerContext, event: WriteEvent) =>
                     e instanceof Error ? e : new Error(String(e)),
                 });
                 yield* ctx.rootCache.set(updated);
+                // Recorded in the same critical section as the cache
+                // write (zenbu.js#29) so a concurrent connect can never
+                // observe a root/version pair that didn't happen together.
+                return yield* ctx.rootVersionLog.record(event.op);
               }),
             ),
           ),
@@ -128,11 +132,14 @@ const handleWriteImpl = (ctx: DbHandlerContext, event: WriteEvent) =>
           return;
         }
 
+        const rootSetVersion = writeExit.value;
+
         sendAck({
           session,
           ack: makeAck({
             requestId: event.requestId,
             sessionId: event.sessionId,
+            data: { version: rootSetVersion },
           }),
         });
 
@@ -142,6 +149,7 @@ const handleWriteImpl = (ctx: DbHandlerContext, event: WriteEvent) =>
             sessions,
             excludeSessionId: event.sessionId,
             op: event.op,
+            version: rootSetVersion,
           }),
         );
         return;
@@ -181,6 +189,7 @@ const handleWriteImpl = (ctx: DbHandlerContext, event: WriteEvent) =>
                     e instanceof Error ? e : new Error(String(e)),
                 });
                 yield* ctx.rootCache.set(updated);
+                return yield* ctx.rootVersionLog.record(event.op);
               }),
             ),
           ),
@@ -222,11 +231,14 @@ const handleWriteImpl = (ctx: DbHandlerContext, event: WriteEvent) =>
           return;
         }
 
+        const rootDeleteVersion = writeExit.value;
+
         sendAck({
           session,
           ack: makeAck({
             requestId: event.requestId,
             sessionId: event.sessionId,
+            data: { version: rootDeleteVersion },
           }),
         });
 
@@ -236,6 +248,7 @@ const handleWriteImpl = (ctx: DbHandlerContext, event: WriteEvent) =>
             sessions,
             excludeSessionId: event.sessionId,
             op: event.op,
+            version: rootDeleteVersion,
           }),
         );
         return;
