@@ -13,7 +13,7 @@ import {
 import type { CollectionState, ClientState, ClientEvent, KyjuJSON } from "../shared";
 import type { SchemaShape, InferRoot, CollectionRefBrand, InferCollectionItem } from "../db/schema";
 import type { ClientProxy } from "../client/client";
-import { createReadTrackingProxy, pruneToLeafPaths, unwrapTracked } from "./read-tracking";
+import { collectReturnedPaths, createReadTrackingProxy, pruneToLeafPaths, unwrapTracked } from "./read-tracking";
 
 export type CollectionResult<Item> = {
   items: Item[];
@@ -79,7 +79,12 @@ export function createKyjuReact<
     const isEqualRef = useRef<((a: T, b: T) => boolean) | undefined>(isEqual);
     isEqualRef.current = isEqual;
 
-    const cacheRef = useRef<{ output: T } | null>(null);
+    // Caches the last computed output plus the `(root, selector)` pair that
+    // produced it, so `getSnapshot` can skip rebuilding the read-tracking
+    // proxy tree when nothing relevant changed (see the fast path below).
+    const cacheRef = useRef<{ output: T; root: unknown; sel: unknown } | null>(
+      null,
+    );
     // Paths the selector touched on its most recent run (zenbu.js#31). Read
     // by `getPaths` below — a thunk, not a snapshot — because the fiber
     // that decides whether to notify calls it fresh on every write, and a
@@ -104,8 +109,31 @@ export function createKyjuReact<
         watchedPathsRef.current = null;
         return root;
       }
-      const { proxy, getPaths, rawByProxy } = createReadTrackingProxy(root);
+      // Fast path (zenbu.js#31 perf): `useSyncExternalStore` calls
+      // `getSnapshot` on every render, not just after a notification, and a
+      // selector that scans a large collection pays an O(n) proxy-build cost
+      // each call. If neither the store root nor the selector *reference*
+      // has changed since the last computation, the output and the watched
+      // paths are both still valid — reuse them and skip the whole tracked
+      // run. Gating on selector identity (not just root) is what keeps this
+      // sound: an inline selector that closes over changed props (e.g.
+      // `root => root.items.find(i => i.id === activeId)`) gets a fresh
+      // reference and correctly falls through to a full recompute, so a
+      // selector whose dependencies shifted between renders still re-tracks.
+      // Memoizing a heavy selector (`useCallback`) therefore makes this
+      // fast path apply — the recommended remedy if the per-render cost of a
+      // large-collection selector ever shows up in a profile.
+      const cache = cacheRef.current;
+      if (cache != null && cache.root === root && cache.sel === sel) {
+        return cache.output;
+      }
+      const { proxy, getPaths, rawByProxy, pathByProxy } = createReadTrackingProxy(root);
       const selectorResult = sel(proxy as Root);
+      // Paths of the values the selector RETURNS (as opposed to merely
+      // traversed) — computed from the still-wrapped result, before
+      // unwrapping strips the proxies. These must survive pruning so an
+      // edit to any field of returned data re-renders (zenbu.js#31).
+      const returnedPaths = collectReturnedPaths(selectorResult, pathByProxy);
       // Unwrap any tracking-proxy references in the result back to plain
       // data before it's cached or returned — the proxy only exists to
       // observe access during this call. Returning it directly would mint
@@ -118,13 +146,18 @@ export function createKyjuReact<
       // whole root.
       watchedPathsRef.current = next === (root as unknown as T)
         ? null
-        : pruneToLeafPaths(getPaths());
-      const cache = cacheRef.current;
+        : pruneToLeafPaths(getPaths(), returnedPaths);
       if (cache != null) {
         const eq = isEqualRef.current ?? shallowEqual;
-        if (eq(cache.output, next)) return cache.output;
+        // Preserve the prior reference when the value is unchanged so
+        // `useSyncExternalStore` sees a stable snapshot, but refresh the
+        // cache key so the fast path above can short-circuit next render.
+        if (eq(cache.output, next)) {
+          cacheRef.current = { output: cache.output, root, sel };
+          return cache.output;
+        }
       }
-      cacheRef.current = { output: next };
+      cacheRef.current = { output: next, root, sel };
       return next;
     }, [replica]);
 

@@ -153,6 +153,74 @@ const applyWriteBatch = ({
 // go through the same reducer.
 const applyReplicatedWrite = applyWrite;
 
+/** Fold a single root op into a bare root (no surrounding client state).
+ * Used only to reconstruct the "server-accepted" root during rollback. */
+const applyRootOp = (root: KyjuJSON, op: WriteOp): KyjuJSON => {
+  switch (op.type) {
+    case "root.set":
+      return setAtPath({ root, path: op.path, value: op.value });
+    case "root.delete":
+      return deleteAtPath({ root, path: op.path });
+    default:
+      return root;
+  }
+};
+
+/**
+ * Undo the optimistic apply of the root ops at or after `failedIndex` in a
+ * `write` / `write-batch` whose server ack errored (or was never accepted),
+ * so the replica's local root can't keep a change the server rejected.
+ *
+ * Why this matters (zenbu.js#29): reconnect uses delta sync — it layers the
+ * server's missed ops onto the root the replica already has rather than
+ * replacing it. That's only sound if the local root never diverges from the
+ * server except by ops the server WILL replay. A write the server rejected
+ * (`WriteFailedError`) is never in that set, so without this rollback it
+ * would stay visible forever and a delta reconnect would never repair it.
+ *
+ * `ops[0..failedIndex-1]` were accepted by the server (their acks came back
+ * clean), so the correct local root is `priorRoot` with just those applied.
+ * We revert only the paths the rejected/unsent ops touched, leaving any
+ * concurrent writes to unrelated paths intact. Only root ops are delta-
+ * synced (collections/blobs are re-fetched fresh on reconnect) and batches
+ * only ever carry root ops, so root ops are all this needs to handle.
+ */
+const rollbackFailedRootOps = ({
+  stateRef,
+  priorRoot,
+  ops,
+  failedIndex,
+}: {
+  stateRef: Ref.Ref<ClientState>;
+  priorRoot: KyjuJSON;
+  ops: WriteOp[];
+  failedIndex: number;
+}) =>
+  applyState({
+    ref: stateRef,
+    fn: (state) => {
+      const acceptedRoot = ops
+        .slice(0, failedIndex)
+        .reduce(applyRootOp, priorRoot);
+      let root = state.root;
+      for (let i = failedIndex; i < ops.length; i++) {
+        const op = ops[i]!;
+        if (op.type !== "root.set" && op.type !== "root.delete") continue;
+        if (op.path.length === 0) {
+          // Whole-root replace: restore the server-accepted root wholesale.
+          root = acceptedRoot;
+          continue;
+        }
+        const target = getAtPath(acceptedRoot, op.path);
+        root =
+          target !== undefined
+            ? setAtPath({ root, path: op.path, value: target as KyjuJSON })
+            : deleteAtPath({ root, path: op.path });
+      }
+      return { ...state, root };
+    },
+  });
+
 /**
  * Fold a `RootSync` connect ack (full or delta) into `{ root, version }`.
  * For `mode: "delta"`, replays the missed root ops onto the root we
@@ -363,6 +431,9 @@ const createReplicaEffect = (
 
           case "write": {
             const state = yield* requireConnected({ ref: stateRef });
+            // Captured before the optimistic apply so a rejected write can
+            // be rolled back to it (zenbu.js#29 reconnect drift).
+            const priorRoot = state.root;
             yield* traceKyju(
               "kyju:replica.applyWrite",
               applyWrite({ stateRef, op: event.op }),
@@ -384,7 +455,15 @@ const createReplicaEffect = (
               ),
               { op: event.op.type },
             );
-            if (writeAck.error) return yield* Effect.fail(writeAck.error);
+            if (writeAck.error) {
+              yield* rollbackFailedRootOps({
+                stateRef,
+                priorRoot,
+                ops: [event.op],
+                failedIndex: 0,
+              });
+              return yield* Effect.fail(writeAck.error);
+            }
             // Root ops carry the server's resulting version back on the
             // ack (zenbu.js#29) — tracked on `rootVersionRef`, not
             // `stateRef`, so this costs subscribers nothing.
@@ -397,6 +476,10 @@ const createReplicaEffect = (
           case "write-batch": {
             const state = yield* requireConnected({ ref: stateRef });
             if (event.ops.length === 0) return;
+            // Captured before the optimistic batch apply so any ops the
+            // server rejects (or never receives) can be rolled back while
+            // keeping the ones it already accepted (zenbu.js#29 drift).
+            const priorRoot = state.root;
 
             // ONE Ref.update for the whole batch — subscribers see one
             // transition for the entire `client.update(fn)` call, so
@@ -414,10 +497,12 @@ const createReplicaEffect = (
             }
 
             // Replicate to server op-by-op so the wire protocol stays
-            // unchanged. If an ack errors we surface it; earlier ops in
-            // the batch are already applied locally — same loss-of-atomicity
-            // contract as the single-op `kind: "write"` path on failure.
-            for (const op of event.ops) {
+            // unchanged. If an ack errors, roll back the failed op and any
+            // not-yet-sent ops after it — the ops before it were accepted,
+            // so local state converges to exactly what the server holds and
+            // a later delta reconnect stays sound.
+            for (let i = 0; i < event.ops.length; i++) {
+              const op = event.ops[i]!;
               const writeRequestId = nanoid();
               const writeAck = yield* traceKyju(
                 "kyju:replica.sendToServer",
@@ -433,7 +518,15 @@ const createReplicaEffect = (
                 ),
                 { op: op.type },
               );
-              if (writeAck.error) return yield* Effect.fail(writeAck.error);
+              if (writeAck.error) {
+                yield* rollbackFailedRootOps({
+                  stateRef,
+                  priorRoot,
+                  ops: event.ops,
+                  failedIndex: i,
+                });
+                return yield* Effect.fail(writeAck.error);
+              }
               if (writeAck.version !== undefined) {
                 yield* Ref.set(rootVersionRef, writeAck.version);
               }

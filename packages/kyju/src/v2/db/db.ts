@@ -454,10 +454,22 @@ const createDbEffect = <TShape extends SchemaShape>(
       makeRootCache(fs, config, rootMutex),
     );
 
-    // In-memory only (zenbu.js#29) — a fresh process starts back at
-    // version 0 with an empty log, which `getOpsSince` treats as "can't
-    // serve a delta" whenever a reconnecting client's remembered version
-    // is nonzero, correctly forcing a full resync after a restart.
+    // In-memory only (zenbu.js#29): the version counter and op log live
+    // with the process and are rebuilt from scratch on every restart. Note
+    // this does NOT mean "always version 0 with an empty log after boot" —
+    // startup migrations run through `client.update` → `handleWrite`, which
+    // records their root ops here (see `runPlugins` below), so a boot that
+    // applies migrations comes up at version N with N entries already.
+    //
+    // What actually keeps a delta reconnect from being served a bogus delta
+    // across a restart is that a client reconnecting to a restarted process
+    // does so with a brand-new replica whose first `connect` carries no
+    // `sinceVersion` — so it always takes the full-sync path. The delta
+    // path is reached only by a replica that stayed alive across a transient
+    // transport drop within THIS same process (one continuous version
+    // space). `getOpsSince` is the backstop: it refuses a delta when the
+    // client's `sinceVersion` is ahead of the current version (a regressed
+    // counter) or older than the bounded log retains.
     const rootVersionLog = yield* makeRootVersionLog(config.rootOpLogCapacity);
 
     const ctx: DbHandlerContext = {
