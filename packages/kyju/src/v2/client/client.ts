@@ -749,7 +749,17 @@ function wrapEffectProxy(target: any): any {
           if (Effect.isEffect(result)) {
             return Effect.runPromise(
               (result as Effect.Effect<any, any, never>).pipe(
-                Effect.catchAll(() => Effect.void),
+                Effect.catchAll((error) =>
+                  Effect.fail(
+                    error instanceof Error
+                      ? error
+                      : new Error(
+                          `${(error as KyjuError)?._tag ?? "KyjuError"}: ${
+                            (error as KyjuError)?.message ?? "request failed"
+                          }`,
+                        ),
+                  ),
+                ),
               ),
             );
           }
